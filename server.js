@@ -1,182 +1,182 @@
 require("dotenv").config();
 const express = require("express");
-const cors = require("cors");
-const bcrypt = require("bcryptjs");
+const bodyParser = require("body-parser");
 const jwt = require("jsonwebtoken");
-const db = require("./database.js");
-const authenticateToken = require("./middleware/auth.js");
+const bcrypt = require("bcryptjs");
+const { dbMovies, dbDirectors } = require("./database.js");
 
 const app = express();
 const PORT = process.env.PORT || 3200;
-const JWT_SECRET = process.env.JWT_SECRET || "rahasia_super_aman";
+const JWT_SECRET = process.env.JWT_SECRET || "rahasia";
 
-// Middleware utama
-app.use(cors());
-app.use(express.json());
+// Middleware untuk parsing JSON body
+app.use(bodyParser.json());
 
-// Status server
-app.get("/status", (req, res) => {
-  res.json({ ok: true, status: "Server is running", service: "Movie API" });
-});
+// middleware authentikasi
+function authenticateToken(req, res, next) {
+  const authHeader = req.headers["authorization"];
+  const token = authHeader && authHeader.split(" ")[1];
 
-// AUTH SECTION 
+  if (!token) return res.status(401).json({ message: "Token tidak ditemukan" });
 
-// REGISTER
-app.post("/register", (req, res) => {
+  jwt.verify(token, JWT_SECRET, (err, decoded) => {
+    if (err) return res.status(403).json({ message: "Token tidak valid" });
+
+    req.user = decoded.user;
+    next();
+  });
+}
+
+// middleware autorisasi role
+function authorizeRole(role) {
+  return (req, res, next) => {
+    if (req.user && req.user.role === role) {
+      next();
+    } else {
+      return res.status(403).json({ message: "Akses ditolak: Role tidak sesuai" });
+    }
+  };
+}
+
+// endpoint registrasi user default
+app.post("/auth/register", (req, res) => {
   const { username, password } = req.body;
-  if (!username || !password || password.length < 6) {
-    return res.status(400).json({ error: "Username dan password tidak valid" });
-  }
 
-  bcrypt.hash(password, 10, (err, hashedPassword) => {
+  if (!username || !password)
+    return res.status(400).json({ message: "Username dan password wajib diisi" });
+
+  const hashedPassword = bcrypt.hashSync(password, 10);
+
+  const sql = "INSERT INTO users (username, password, role) VALUES (?, ?, ?)";
+  const params = [username.toLowerCase(), hashedPassword, "user"];
+
+  dbDirectors.run(sql, params, function (err) {
     if (err) {
-      console.error("Error hashing password:", err);
-      return res.status(500).json({ error: "Gagal memproses pendaftaran" });
+      if (err.message.includes("UNIQUE"))
+        return res.status(409).json({ error: "Username sudah digunakan" });
+
+      return res.status(500).json({ error: err.message });
     }
 
-    const sql = "INSERT INTO users (username, password) VALUES (?, ?)";
-    db.run(sql, [username.toLowerCase(), hashedPassword], function (err) {
-      if (err) {
-        if (err.message.includes("UNIQUE constraint")) {
-          return res.status(409).json({ error: "Username sudah terdaftar" });
-        }
-        return res.status(500).json({ error: "Gagal menyimpan pengguna" });
-      }
-      res.status(201).json({
-        message: "Registrasi berhasil",
-        userId: this.lastID,
-      });
-    });
+    res.status(201).json({ message: "Registrasi berhasil", userId: this.lastID });
   });
 });
 
-// LOGIN
-app.post("/login", (req, res) => {
+// endpoint registrasi admin
+app.post("/auth/register-admin", (req, res) => {
   const { username, password } = req.body;
+
+  const hashedPassword = bcrypt.hashSync(password, 10);
+
+  const sql = "INSERT INTO users (username, password, role) VALUES (?, ?, ?)";
+  const params = [username.toLowerCase(), hashedPassword, "admin"];
+
+  dbDirectors.run(sql, params, function (err) {
+    if (err) {
+      if (err.message.includes("UNIQUE")) {
+        return res.status(409).json({ error: "Username admin sudah ada" });
+      }
+      return res.status(500).json({ error: err.message });
+    }
+
+    res.status(201).json({ message: "Admin berhasil dibuat", userId: this.lastID });
+  });
+});
+
+// endpoint login sesuai role
+app.post("/auth/login", (req, res) => {
+  const { username, password } = req.body;
+
   if (!username || !password)
-    return res.status(400).json({ error: "Username dan password wajib diisi" });
+    return res.status(400).json({ message: "Username dan password wajib diisi" });
 
   const sql = "SELECT * FROM users WHERE username = ?";
-  db.get(sql, [username.toLowerCase()], (err, user) => {
-    if (err || !user)
-      return res.status(401).json({ error: "Username atau password salah" });
+  dbDirectors.get(sql, [username.toLowerCase()], (err, user) => {
+    if (err) return res.status(500).json({ message: "Terjadi kesalahan server" });
+    if (!user) return res.status(404).json({ message: "User tidak ditemukan" });
 
-    bcrypt.compare(password, user.password, (err, isMatch) => {
-      if (err || !isMatch)
-        return res.status(401).json({ error: "Username atau password salah" });
+    const validPassword = bcrypt.compareSync(password, user.password);
+    if (!validPassword)
+      return res.status(401).json({ message: "Password salah" });
 
-      const payload = { id: user.id, username: user.username };
-      const token = jwt.sign(payload, JWT_SECRET, { expiresIn: "1h" });
-      res.json({ message: "Login sukses", token });
+    const payload = {
+      user: {
+        id: user.id,
+        username: user.username,
+        role: user.role
+      }
+    };
+
+    jwt.sign(payload, JWT_SECRET, { expiresIn: "1h" }, (err, token) => {
+      res.json({ message: "Login berhasil", token: token });
     });
   });
 });
 
-//MOVIES SECTION
 
-// GET semua film
-app.get("/movies", (req, res) => {
-  const sql = "SELECT * FROM movies ORDER BY id ASC";
-  db.all(sql, [], (err, rows) => {
-    if (err) return res.status(400).json({ error: err.message });
-    res.json({ message: "success", data: rows });
-  });
-});
+// directors
 
-// GET film berdasarkan ID
-app.get("/movies/:id", (req, res) => {
-  const sql = "SELECT * FROM movies WHERE id = ?";
-  db.get(sql, [req.params.id], (err, row) => {
-    if (err) return res.status(400).json({ error: err.message });
-    if (!row) return res.status(404).json({ message: "Movie not found" });
-    res.json({ message: "success", data: row });
-  });
-});
-
-// POST tambah film (dengan autentikasi)
-app.post("/movies", authenticateToken, (req, res) => {
-  const { title, director, year } = req.body;
-  if (!title || !director || !year)
-    return res
-      .status(400)
-      .json({ message: "Judul, sutradara, dan tahun wajib diisi" });
-
-  const sql = "INSERT INTO movies (title, director, year) VALUES (?, ?, ?)";
-  db.run(sql, [title, director, year], function (err) {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json({ message: "Movie berhasil ditambahkan", id: this.lastID });
-  });
-});
-
-//DIRECTORS SECTION 
-
-// GET semua sutradara
+// GET Directors (public)
 app.get("/directors", (req, res) => {
   const sql = "SELECT * FROM directors ORDER BY id ASC";
-  db.all(sql, [], (err, rows) => {
-    if (err) return res.status(400).json({ error: err.message });
-    res.json({ message: "success", data: rows });
+  dbDirectors.all(sql, [], (err, rows) => {
+    if (err) return res.status(500).json({ message: "Gagal mengambil data" });
+    res.json({ data: rows });
   });
 });
 
-// GET sutradara berdasarkan nama
-app.get("/directors/:name", (req, res) => {
-  const sql = "SELECT * FROM directors WHERE name = ?";
-  db.all(sql, [req.params.name], (err, rows) => {
-    if (err) return res.status(400).json({ error: err.message });
-    if (rows.length === 0)
-      return res.status(404).json({ message: "Director not found" });
-    res.json({ message: "success", data: rows });
+// GET by ID (public)
+app.get("/directors/:id", (req, res) => {
+  const sql = "SELECT * FROM directors WHERE id = ?";
+  dbDirectors.get(sql, [req.params.id], (err, row) => {
+    if (!row) return res.status(404).json({ message: "Tidak ditemukan" });
+    res.json({ data: row });
   });
 });
 
-// POST tambah sutradara
+// POST Directors (User & Admin)
 app.post("/directors", authenticateToken, (req, res) => {
   const { name, country } = req.body;
-  if (!name || !country)
-    return res
-      .status(400)
-      .json({ message: "Nama dan negara sutradara wajib diisi" });
-
   const sql = "INSERT INTO directors (name, country) VALUES (?, ?)";
-  db.run(sql, [name, country], function (err) {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json({ message: "Director berhasil ditambahkan", id: this.lastID });
+
+  dbDirectors.run(sql, [name, country], function (err) {
+    if (err) return res.status(500).json({ message: "Gagal menambah data" });
+    res.json({ message: "Data ditambahkan", id: this.lastID });
   });
 });
 
-// PUT ubah sutradara
-app.put("/directors/:id", authenticateToken, (req, res) => {
+// PUT (Admin only)
+app.put("/directors/:id", [authenticateToken, authorizeRole("admin")], (req, res) => {
   const { name, country } = req.body;
-  const { id } = req.params;
-
-  if (!name || !country)
-    return res
-      .status(400)
-      .json({ message: "Nama dan negara sutradara wajib diisi" });
-
   const sql = "UPDATE directors SET name = ?, country = ? WHERE id = ?";
-  db.run(sql, [name, country, id], function (err) {
-    if (err) return res.status(500).json({ error: err.message });
-    if (this.changes === 0)
-      return res.status(404).json({ message: "Director tidak ditemukan" });
-    res.json({ message: "Director berhasil diperbarui" });
+
+  dbDirectors.run(sql, [name, country, req.params.id], function (err) {
+    if (this.changes === 0) return res.status(404).json({ message: "Tidak ditemukan" });
+    res.json({ message: "Data diperbarui" });
   });
 });
 
-// DELETE hapus sutradara
-app.delete("/directors/:id", authenticateToken, (req, res) => {
-  const { id } = req.params;
+// DELETE (Admin only)
+app.delete("/directors/:id", [authenticateToken, authorizeRole("admin")], (req, res) => {
   const sql = "DELETE FROM directors WHERE id = ?";
-  db.run(sql, [id], function (err) {
-    if (err) return res.status(500).json({ error: err.message });
-    if (this.changes === 0)
-      return res.status(404).json({ message: "Director tidak ditemukan" });
-    res.json({ message: "Director berhasil dihapus" });
+
+  dbDirectors.run(sql, [req.params.id], function (err) {
+    if (this.changes === 0) return res.status(404).json({ message: "Tidak ditemukan" });
+    res.json({ message: "Data dihapus" });
   });
 });
 
-//START SERVER
+
+// endpoint status
+app.get("/status", (req, res) => {
+  res.json({
+    ok: true,
+    status: "Server is running",
+    service: "Directors API (JWT + RBAC)",
+  });
+});
+
+// jalankan server
 app.listen(PORT, () => {
-  console.log(`Server aktif di http://localhost:${PORT}`);
+  console.log(`Server berjalan di http://localhost:${PORT}`);
 });
